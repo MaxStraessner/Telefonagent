@@ -1,6 +1,10 @@
-from uuid import uuid4
+import base64
+import hashlib
+import io
+import json
+import wave
+from uuid import UUID, uuid4
 
-import httpx
 from sqlalchemy import func, select
 
 from app.api.dependencies import TenantContext, UserContext, get_tenant_context, get_user_context
@@ -119,7 +123,7 @@ def test_invalid_voice_speed_and_empty_required_fields_are_rejected(client):
     assert response.status_code == 422
 
 
-def test_integrated_greeting_is_prepared_once_and_invalid_text_keeps_current_version(monkeypatch, client):
+def test_integrated_greeting_is_prepared_once_and_invalid_text_keeps_current_version(monkeypatch, client, db):
     generated = []
 
     async def synthesize(_, __, payload):
@@ -138,6 +142,11 @@ def test_integrated_greeting_is_prepared_once_and_invalid_text_keeps_current_ver
     assert saved.status_code == 200 and saved.json()["integrated_greeting"] is True
     assert generated[0]["voice"] == "coral"
     assert generated[0]["input"] == payload["message_greeting"].replace("{Name}", original["company_name"])
+    db.expire_all()
+    stored = db.scalar(select(AgentConfiguration).where(AgentConfiguration.tenant_id == UUID(original["tenant_id"])))
+    legacy = {**generated[0], "response_format": "pcm", "model": "gpt-4o-mini-tts"}
+    assert stored.greeting_audio_digest == hashlib.sha256(json.dumps(legacy, sort_keys=True).encode()).hexdigest()
+    assert stored.greeting_audio == bytes([255]) * 160  # 20 ms of raw 8 kHz mu-law silence
     saved_again = client.put("/api/v1/agent/config", json={**payload, "expected_version": saved.json()["version"]})
     assert saved_again.status_code == 200 and len(generated) == 1
     runtime = client.post("/api/v1/agent/test-session")
@@ -146,7 +155,12 @@ def test_integrated_greeting_is_prepared_once_and_invalid_text_keeps_current_ver
     assert "schriftlich ausrichten" in runtime.json()["telephone_greeting"]
     assert runtime.json()["telephone_opening_voice"] == "coral"
     assert runtime.json()["telephone_turn_detection"] == "live_duplex"
-    restore = {**configuration_write(original), "expected_version": saved_again.json()["version"]}
+    changed = client.put("/api/v1/agent/config", json={
+        **payload, "expected_version": saved_again.json()["version"],
+        "message_greeting": "Ich bin eine KI und halte Ihre Nachricht schriftlich fest.",
+    })
+    assert changed.status_code == 200 and len(generated) == 2
+    restore = {**configuration_write(original), "expected_version": changed.json()["version"]}
     assert client.put("/api/v1/agent/config", json=restore).status_code == 200
 
 
@@ -257,21 +271,35 @@ def test_server_context_keeps_second_tenant_strictly_separate(client, db):
 
 
 class PreviewClient:
-    def __init__(self, **_kwargs): pass
+    def __init__(self, url, *, additional_headers, **kwargs):
+        assert url.endswith("/v1/realtime?model=gpt-realtime-2.1-mini")
+        assert additional_headers["Authorization"].startswith("Bearer ")
+        assert additional_headers["OpenAI-Safety-Identifier"]
+        self.events = iter([{"type": "session.updated"},
+                            {"type": "response.output_audio.delta", "delta": base64.b64encode(bytes(12)).decode()},
+                            {"type": "response.done", "response": {"status": "completed"}}])
+
     async def __aenter__(self): return self
     async def __aexit__(self, *_args): return None
-    async def post(self, _url, *, headers, json):
-        assert headers["Authorization"].startswith("Bearer ")
-        assert json["voice"] == "marin" and json["speed"] == 1.0
-        assert "norddeutschen Färbung" in json["instructions"]
-        return httpx.Response(200, content=b"fake-mp3", request=httpx.Request("POST", "https://api.openai.com/v1/audio/speech"))
+    async def recv(self): return json.dumps(next(self.events))
+    async def send(self, raw):
+        event = json.loads(raw)
+        if event["type"] == "session.update":
+            output = event["session"]["audio"]["output"]
+            assert output == {"voice": "marin", "speed": 1.0, "format": {"type": "audio/pcm", "rate": 24000}}
+        else:
+            assert event["type"] == "response.create"
+            assert "norddeutschen Färbung" in event["response"]["instructions"]
+            assert event["response"]["input"][0]["content"][0]["text"] == "Guten Tag"
 
 
 def test_voice_preview_is_server_side_and_returns_audio(monkeypatch, client):
-    monkeypatch.setattr("app.services.speech.httpx.AsyncClient", PreviewClient)
+    monkeypatch.setattr("app.services.speech.connect", PreviewClient)
     app.dependency_overrides[get_settings] = lambda: configured_settings()
     response = client.post("/api/v1/agent/voice-preview", json={"voice": "marin", "speed": 1.0, "text": "Guten Tag", "pronunciation_style": "regional", "regional_accent": "north_german", "pronunciation_instructions": ""})
     assert response.status_code == 200
-    assert response.headers["content-type"] == "audio/mpeg"
-    assert response.content == b"fake-mp3"
+    assert response.headers["content-type"] == "audio/wav"
+    with wave.open(io.BytesIO(response.content)) as wav:
+        assert (wav.getnchannels(), wav.getframerate(), wav.getsampwidth()) == (1, 24000, 2)
+        assert wav.readframes(6) == bytes(12)
     assert "server-only-test-key" not in response.text
