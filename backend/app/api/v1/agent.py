@@ -1,3 +1,6 @@
+import io
+import wave
+
 from fastapi import APIRouter, Depends, HTTPException, Response
 from sqlalchemy.orm import Session
 
@@ -176,8 +179,8 @@ async def voice_preview(
 ) -> Response:
     enforce_rate_limit(f"voice-preview:{context.id}:{user.id}", limit=10)
     request_payload = {
-        "model": "gpt-4o-mini-tts", "voice": payload.voice, "speed": payload.speed,
-        "input": payload.text, "response_format": "mp3",
+        "voice": payload.voice, "speed": payload.speed,
+        "input": payload.text,
         "instructions": compile_pronunciation_instruction(
             payload.pronunciation_style,
             payload.regional_accent,
@@ -185,4 +188,8 @@ async def voice_preview(
         ),
     }
     audio = await render_speech(settings, context, request_payload)
-    return Response(content=audio, media_type="audio/mpeg", headers={"Cache-Control": "no-store"})
+    buffer = io.BytesIO()
+    with wave.open(buffer, "wb") as wav:
+        wav.setparams((1, 2, 24000, 0, "NONE", ""))
+        wav.writeframes(audio)
+    return Response(content=buffer.getvalue(), media_type="audio/wav", headers={"Cache-Control": "no-store"})

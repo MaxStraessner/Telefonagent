@@ -141,7 +141,7 @@ export const api = {
   agentPromptPreview: (signal?: AbortSignal) => request<PromptPreview>("/agent/prompt-preview", { signal }),
   voicePreview: async (value: Pick<AgentConfiguration, "pronunciation_style" | "regional_accent" | "pronunciation_instructions"> & { voice: string; speed: number; text: string }) => {
     const csrf = csrfToken();
-    const response = await fetch(`${API_BASE_URL}/agent/voice-preview`, { method: "POST", credentials: "include", headers: { Accept: "audio/mpeg", "Content-Type": "application/json", ...(csrf ? { "X-CSRF-Token": csrf } : {}) }, body: JSON.stringify(value) });
+    const response = await fetch(`${API_BASE_URL}/agent/voice-preview`, { method: "POST", credentials: "include", headers: { Accept: "audio/wav", "Content-Type": "application/json", ...(csrf ? { "X-CSRF-Token": csrf } : {}) }, body: JSON.stringify(value) });
     if (!response.ok) {
       if (response.status === 401) window.dispatchEvent(new Event("telefonagent:unauthorized"));
       const body = await response.json().catch(() => null) as { error?: { code?: string; message?: string } } | null;
